@@ -1,0 +1,1130 @@
+diff --git a/build_files/cmake/platform/platform_apple_xcode.cmake b/build_files/cmake/platform/platform_apple_xcode.cmake
+index 03372f98..29b08ce5 100644
+--- a/build_files/cmake/platform/platform_apple_xcode.cmake
++++ b/build_files/cmake/platform/platform_apple_xcode.cmake
+@@ -338,9 +338,11 @@ if(NOT ${CMAKE_GENERATOR} MATCHES "Xcode")
+   add_definitions("-DMACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+ endif()
+ 
+-# iOS device: built for one iPad's chip (its scheduling, its instructions), not a generic ARM64.
++# iOS device: the oldest chip the app installs on (Info.plist asks for M1 or newer). A newer chip
++# here lets clang use instructions older iPads lack (apple-m5: CSSC), and the app then stops at
++# launch with an illegal instruction.
+ if(APPLE_TARGET_DEVICE STREQUAL "ios")
+-  set(APPLE_IOS_CPU "apple-m5" CACHE STRING "Apple chip the iOS build is tuned for (clang -mcpu)")
++  set(APPLE_IOS_CPU "apple-m1" CACHE STRING "Apple chip the iOS build is tuned for (clang -mcpu)")
+   if(APPLE_IOS_CPU)
+     string(APPEND CMAKE_C_FLAGS " -mcpu=${APPLE_IOS_CPU}")
+     string(APPEND CMAKE_CXX_FLAGS " -mcpu=${APPLE_IOS_CPU}")
+diff --git a/doc/ipad/guide/03-touch-gestures.md b/doc/ipad/guide/03-touch-gestures.md
+index 52097a94..501733e4 100644
+--- a/doc/ipad/guide/03-touch-gestures.md
++++ b/doc/ipad/guide/03-touch-gestures.md
+@@ -27,7 +27,8 @@ What **one finger** does on your work depends on how you work:
+ | Two-finger double tap | View All | In the node editors, animation editors, Sequencer, Image/UV and Movie Clip editors |
+ | Edge swipe from the left or right | Shows the Toolbar or Sidebar | Only in a 3D view in Focus Mode |
+ | Mouse or trackpad click and drag | Same as a finger tap and a finger drag | See [chapter 5](05-keyboard-and-mouse.md) |
+-| Two-finger twist, three-finger swipe | Nothing yet | Rotating by twist and iPadOS's undo swipe are planned |
++| Two-finger twist | Nothing yet | Rotating by twist is planned |
++| Three-finger drag | Orbits the 3D view | Move all three fingers together. While the Pencil is touching, orbit ends the current stroke at its last point. Lift and touch down to draw again. |
+ 
+ ## The 3D view in Touch mode
+ 
+@@ -43,7 +44,7 @@ Touch mode is the default since beta 1.04, in the Touch interface.
+ | A drag that starts a transform (a handle, a tool's drag) | <mark>Starts where the finger came down, so the handle stays under it (1.05)</mark> | |
+ | A second finger lands during a drag | Ends the drag or stroke where it is; then two fingers pan and zoom | Same |
+ | Hold still | The context menu (Blender's right-click menu) | The mode's context menu |
+-| Turning the view | Not with one finger: tap the puck's dot (lower left) to open it and push its on-screen stick, or use a game controller's left stick, the navigation gizmo or the View menu. A finger presses the gizmo's buttons (1.04) | Same |
++| Turning the view | Drag three fingers, or tap the puck's dot (lower left) to open it and push its on-screen stick, or use a game controller's left stick, the navigation gizmo or the View menu. A finger presses the gizmo's buttons (1.04) | Same |
+ 
+ ## The 3D view in Pencil mode, and in the Desktop style
+ 
+diff --git a/intern/ghost/GHOST_Types.hh b/intern/ghost/GHOST_Types.hh
+index 1e6e8976..345fa70d 100644
+--- a/intern/ghost/GHOST_Types.hh
++++ b/intern/ghost/GHOST_Types.hh
+@@ -796,6 +796,7 @@ enum GHOST_TIOSGesture {
+   GHOST_kIOSGestureBarrelDoubleTap,
+   /** The Apple Pencil squeezed (Apple Pencil Pro). */
+   GHOST_kIOSGestureBarrelSqueeze,
++  GHOST_kIOSGestureThreeFingerDrag,
+ };
+ 
+ /** What a gesture becomes: the events the window sends. Keep the order (as above). */
+diff --git a/intern/ghost/intern/GHOST_NativeUIIOS.mm b/intern/ghost/intern/GHOST_NativeUIIOS.mm
+index c2d7b206..77e4433d 100644
+--- a/intern/ghost/intern/GHOST_NativeUIIOS.mm
++++ b/intern/ghost/intern/GHOST_NativeUIIOS.mm
+@@ -3644,7 +3644,7 @@ static NSString *const last_enabled_key = @"BlenderNativeInterfaceLastEnabled";
+   NSArray<NSArray<NSString *> *> *styles = @[
+     @[ @"CLASSIC", @"Desktop", @"rectangle.on.rectangle" ],
+     @[ @"TOUCH", @"Touch", @"hand.tap" ],
+-    @[ @"NATIVE_IOS", @"-=S=-", @"sparkles.rectangle.stack" ],
++    @[ @"NATIVE_IOS", @"iPad", @"sparkles.rectangle.stack" ],
+   ];
+   NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+   for (NSArray<NSString *> *style in styles) {
+diff --git a/intern/ghost/intern/GHOST_SystemIOS.mm b/intern/ghost/intern/GHOST_SystemIOS.mm
+index 84e83b0a..b02c0d38 100644
+--- a/intern/ghost/intern/GHOST_SystemIOS.mm
++++ b/intern/ghost/intern/GHOST_SystemIOS.mm
+@@ -473,8 +473,18 @@ static double perf_since_process_start()
+   return (now.tv_sec - start.tv_sec) + (now.tv_usec - start.tv_usec) * 1e-6;
+ }
+ 
++/** The iPad app keeps the events (launch, memory warnings, leaving the app); the measures taken
++ * every five seconds (#perf_flush) are for bench builds: they opened and grew the file for as long
++ * as the app was used. */
++static bool g_perf_periodic = false;
++
+ static void perf_append(NSString *line)
+ {
++#ifdef WITH_SHARIT_IPAD
++  if (g_perf_periodic) {
++    return;
++  }
++#endif
+   NSString *path = [perf_documents() stringByAppendingPathComponent:@"perf.log"];
+   NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:path];
+   if (file == nil) {
+@@ -488,6 +498,10 @@ static void perf_append(NSString *line)
+ 
+ static void perf_refresh_mode(const double now)
+ {
++#ifdef WITH_SHARIT_IPAD
++  /* The A/B switch is a file: the app would list its Documents folder every two seconds. */
++  (void)now;
++#else
+   if (now < g_perf.next_mode_check) {
+     return;
+   }
+@@ -519,6 +533,7 @@ static void perf_refresh_mode(const double now)
+     g_perf.legacy = legacy;
+     perf_append([NSString stringWithFormat:@"mode %s", legacy ? "legacy" : "native"]);
+   }
++#endif
+ }
+ 
+ static float perf_percentile(std::vector<float> &values, const float p)
+@@ -1136,6 +1151,16 @@ static void perf_flush(const double now)
+   if (span < 5.0) {
+     return;
+   }
++  struct Periodic {
++    Periodic()
++    {
++      g_perf_periodic = true;
++    }
++    ~Periodic()
++    {
++      g_perf_periodic = false;
++    }
++  } periodic;
+   latency_flush();
+   memory_report();
+   char shaders[512];
+diff --git a/intern/ghost/intern/GHOST_WindowIOS.mm b/intern/ghost/intern/GHOST_WindowIOS.mm
+index 2a4658ce..78147751 100644
+--- a/intern/ghost/intern/GHOST_WindowIOS.mm
++++ b/intern/ghost/intern/GHOST_WindowIOS.mm
+@@ -503,6 +503,7 @@ static bool sk_landings_two(NSMapTable<UITouch *, NSValue *> *book,
+ - (BOOL)twoFingersNow:(CGPoint *)r_now down:(CGPoint *)r_down window:(GHOST_WindowIOS *)window;
+ /** Takes the Pencil samples gathered since the last call (the caller owns them). */
+ - (NSArray<UITouch *> *)takePencilSamples;
++- (BOOL)orbitStartInView:(UIView *)view center:(CGPoint *)r_center;
+ - (CGPoint)getScaledTouchPoint:(GHOST_WindowIOS *)window;
+ - (CGPoint)getScaledTranslation:(GHOST_WindowIOS *)window;
+ 
+@@ -606,6 +607,38 @@ static bool sk_landings_two(NSMapTable<UITouch *, NSValue *> *book,
+   [super touchesMoved:touches withEvent:event];
+ }
+ 
++/** Require each finger to move in the direction of the drag. A resting contact cannot
++ * start an orbit even if the other contacts moved the recognizer's centroid. */
++- (BOOL)orbitStartInView:(UIView *)view center:(CGPoint *)r_center
++{
++  if (landings.count != 3 || self.numberOfTouches != 3) {
++    return NO;
++  }
++  CGPoint travel[3], total = CGPointZero, center = CGPointZero;
++  int i = 0;
++  for (UITouch *touch in landings) {
++    const CGPoint down = [landings objectForKey:touch].CGPointValue;
++    const CGPoint now = [touch locationInView:view];
++    travel[i] = CGPointMake(now.x - down.x, now.y - down.y);
++    total.x += travel[i].x;
++    total.y += travel[i].y;
++    center.x += down.x;
++    center.y += down.y;
++    i++;
++  }
++  const CGFloat length = hypot(total.x, total.y);
++  if (length < 27.0) {
++    return NO;
++  }
++  for (const CGPoint step : travel) {
++    if (step.x * total.x + step.y * total.y < 5.0 * length) {
++      return NO;
++    }
++  }
++  *r_center = CGPointMake(center.x / 3.0, center.y / 3.0);
++  return YES;
++}
++
+ - (NSArray<UITouch *> *)takePencilSamples
+ {
+   NSArray<UITouch *> *samples = pencil_samples ? [[pencil_samples copy] autorelease] : @[];
+@@ -825,6 +858,11 @@ extern "C" bool GHOST_iosKeysReachBlender(void)
+   GHOSTUITapGestureRecognizer *tap4f_gesture_recognizer;
+   GHOSTUIPanGestureRecognizer *pan_gesture_recognizer;
+   GHOSTUIPanGestureRecognizer *pan2f_gesture_recognizer;
++  GHOSTUIPanGestureRecognizer *orbit_gesture_recognizer;
++  bool orbit_active;
++  bool pencil_contact_interrupted;
++  CGPoint orbit_anchor;
++  CGPoint orbit_remainder;
+   GHOSTUIPinchGestureRecognizer *zoom_gesture_recognizer;
+   GHOSTUIHoverGestureRecognizer *hover_gesture_recognizer;
+   UILongPressGestureRecognizer *long_press_gesture_recognizer;
+@@ -995,6 +1033,7 @@ extern "C" bool GHOST_iosKeysReachBlender(void)
+ - (void)handleTap:(GHOSTUITapGestureRecognizer *)sender;
+ - (void)handlePan:(GHOSTUIPanGestureRecognizer *)sender;
+ - (void)handlePan2f:(GHOSTUIPanGestureRecognizer *)sender;
++- (void)handleOrbit:(GHOSTUIPanGestureRecognizer *)sender;
+ - (void)handleZoom:(GHOSTUIPinchGestureRecognizer *)sender;
+ 
+ /* On screen keyboard handling */
+@@ -1359,6 +1398,7 @@ extern "C" bool GHOST_iosPencilBarrelSqueeze(CGPoint point, bool has_point, int
+                                            (UIGestureRecognizer **)&tap4f_gesture_recognizer,
+                                            (UIGestureRecognizer **)&pan_gesture_recognizer,
+                                            (UIGestureRecognizer **)&pan2f_gesture_recognizer,
++                                           (UIGestureRecognizer **)&orbit_gesture_recognizer,
+                                            (UIGestureRecognizer **)&zoom_gesture_recognizer,
+                                            (UIGestureRecognizer **)&edge_swipe_left,
+                                            (UIGestureRecognizer **)&edge_swipe_right,
+@@ -1502,6 +1542,16 @@ extern "C" bool GHOST_iosPencilBarrelSqueeze(CGPoint point, bool has_point, int
+   pan2f_gesture_recognizer.allowedTouchTypes = @[ @(UITouchTypeDirect) ];
+   [window->getView() addGestureRecognizer:pan2f_gesture_recognizer];
+ 
++  orbit_gesture_recognizer = [[GHOSTUIPanGestureRecognizer alloc]
++      initWithTarget:self
++              action:@selector(handleOrbit:)];
++  orbit_gesture_recognizer.delegate = self;
++  orbit_gesture_recognizer.cancelsTouchesInView = NO;
++  orbit_gesture_recognizer.minimumNumberOfTouches = 3;
++  orbit_gesture_recognizer.maximumNumberOfTouches = 3;
++  orbit_gesture_recognizer.allowedTouchTypes = @[ @(UITouchTypeDirect) ];
++  [window->getView() addGestureRecognizer:orbit_gesture_recognizer];
++
+   /* Pinch/Zoom gesture recognizer. */
+   zoom_gesture_recognizer = [[GHOSTUIPinchGestureRecognizer alloc]
+       initWithTarget:self
+@@ -1734,6 +1784,12 @@ extern "C" bool GHOST_iosPencilBarrelSqueeze(CGPoint point, bool has_point, int
+  * stays a plain touch. */
+ - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer
+ {
++  if (gestureRecognizer == orbit_gesture_recognizer) {
++    const CGPoint point = [orbit_gesture_recognizer getScaledTouchPoint:window];
++    return [self inputAction:GHOST_kIOSGestureThreeFingerDrag
++                     pointer:GHOST_kIOSPointerFinger
++                          at:point] == GHOST_kIOSInputPanOneFinger;
++  }
+   if (gestureRecognizer == long_press_gesture_recognizer) {
+     CGPoint point = [gestureRecognizer locationInView:window->getView()];
+     point = window->scalePointToWindow(point);
+@@ -1767,6 +1823,15 @@ extern "C" bool GHOST_iosPencilBarrelSqueeze(CGPoint point, bool has_point, int
+                  NO;
+     }
+   }
++  if (gestureRecognizer == orbit_gesture_recognizer ||
++      otherGestureRecognizer == orbit_gesture_recognizer)
++  {
++    UIGestureRecognizer *other = gestureRecognizer == orbit_gesture_recognizer ?
++                                     otherGestureRecognizer :
++                                     gestureRecognizer;
++    return other == pan_gesture_recognizer || other == pan2f_gesture_recognizer ||
++           other == zoom_gesture_recognizer;
++  }
+   if (gestureRecognizer == pan2f_gesture_recognizer &&
+       otherGestureRecognizer == zoom_gesture_recognizer)
+   {
+@@ -1937,6 +2002,10 @@ static void live_ink_pencil(const GHOST_LiveInkPhase phase,
+   for (UITouch *touch in touches) {
+     if (touch.type == UITouchTypePencil) {
+       [self setCurrentPencilTouch:touch];
++      pencil_contact_interrupted = orbit_active;
++      if (pencil_contact_interrupted) {
++        break;
++      }
+       [self sk_pencilContactBegan:touch event:event]; /* -=S=- (gp-input, 12-10) */
+       /* -=S=- (gp-input, 12-11): a new contact: only its own predictions (none kept from the
+        * last stroke), and no hover. */
+@@ -2392,6 +2461,9 @@ static bool pencil_touch_is_contact(UITouch *touch)
+ 
+   for (UITouch *touch in touches) {
+     if (touch.type == UITouchTypePencil) {
++      if (pencil_contact_interrupted) {
++        break;
++      }
+       [self setCurrentPencilTouch:touch];
+       [self updateTabletDataFromPencil];
+       GHOST_iosNativeUISetPencilPoint([touch locationInView:window->getView()]);
+@@ -2501,7 +2573,9 @@ static bool pencil_touch_is_contact(UITouch *touch)
+ - (void)handleTap:(GHOSTUITapGestureRecognizer *)sender
+ {
+   /* -=S=- (gp-input, 12-10): the Pencil pressed at contact; its lift is the release. */
+-  if (sender == pencil_tap_gesture_recognizer && pencil_contact_touch) {
++  if (sender == pencil_tap_gesture_recognizer &&
++      (pencil_contact_touch || pencil_contact_interrupted))
++  {
+     return;
+   }
+   CGPoint touch_point = [sender getScaledTouchPoint:window];
+@@ -2670,7 +2744,7 @@ static bool pencil_touch_is_contact(UITouch *touch)
+ 
+ - (void)handleTap2F:(GHOSTUITapGestureRecognizer *)sender
+ {
+-  if (sender.state != UIGestureRecognizerStateEnded) {
++  if (sender.state != UIGestureRecognizerStateEnded || [self pencilIsDown]) {
+     return;
+   }
+ 
+@@ -2703,7 +2777,7 @@ static bool pencil_touch_is_contact(UITouch *touch)
+ 
+ - (void)handleTap3F:(GHOSTUITapGestureRecognizer *)sender
+ {
+-  if (sender.state != UIGestureRecognizerStateEnded) {
++  if (sender.state != UIGestureRecognizerStateEnded || [self pencilIsDown]) {
+     return;
+   }
+ 
+@@ -2726,7 +2800,7 @@ static bool pencil_touch_is_contact(UITouch *touch)
+ 
+ - (void)handleTap4F:(GHOSTUITapGestureRecognizer *)sender
+ {
+-  if (sender.state != UIGestureRecognizerStateEnded) {
++  if (sender.state != UIGestureRecognizerStateEnded || [self pencilIsDown]) {
+     return;
+   }
+ 
+@@ -2778,6 +2852,10 @@ static bool pencil_touch_is_contact(UITouch *touch)
+   const bool sender_ending = sender.state == UIGestureRecognizerStateEnded ||
+                              sender.state == UIGestureRecognizerStateCancelled ||
+                              sender.state == UIGestureRecognizerStateFailed;
++  if (sender_is_pencil && pencil_contact_interrupted) {
++    [sender takePencilSamples];
++    return;
++  }
+   /* -=S=- (gp-input, 12-10): the Pencil pressed at contact (#sk_pencilContactBegan): its samples
+    * went as they came; the drag only lets go, if the lift reaches it first. */
+   if (sender_is_pencil && pencil_contact_touch) {
+@@ -2798,7 +2876,8 @@ static bool pencil_touch_is_contact(UITouch *touch)
+   }
+   if (!sender_is_pencil) {
+     if (sender.state == UIGestureRecognizerStateBegan) {
+-      finger_pan_dropped = [self pencilIsDown] || pan_with_pencil;
++      finger_pan_dropped = [self pencilIsDown] || pan_with_pencil ||
++                           active_fingers.count >= 3 || orbit_active;
+       finger_pan_live = !finger_pan_dropped;
+     }
+     if (finger_pan_dropped) {
+@@ -3100,6 +3179,71 @@ static bool pencil_touch_is_contact(UITouch *touch)
+   [self generateUserInputEvents:event_info];
+ }
+ 
++- (void)handleOrbit:(GHOSTUIPanGestureRecognizer *)sender
++{
++  if (window == nullptr || sender.numberOfTouches != 3 || active_fingers.count > 3 ||
++      (sender.state != UIGestureRecognizerStateBegan &&
++       sender.state != UIGestureRecognizerStateChanged))
++  {
++    orbit_active = false;
++    return;
++  }
++  const CGPoint translation = [sender getScaledTranslation:window];
++  if (!orbit_active) {
++    CGPoint center;
++    if (![sender orbitStartInView:window->getView() center:&center]) {
++      return;
++    }
++    orbit_anchor = window->scalePointToWindow(center);
++    if ([self inputAction:GHOST_kIOSGestureThreeFingerDrag
++                  pointer:GHOST_kIOSPointerFinger
++                       at:orbit_anchor] != GHOST_kIOSInputPanOneFinger)
++    {
++      return;
++    }
++
++    /* Finish the current press before changing the view. Keep this Pencil contact
++     * suppressed until the next touchdown to avoid drawing across the rotated view. */
++    if ([self pencilIsDown]) {
++      pencil_contact_interrupted = true;
++      if (pencil_contact) {
++        [self sk_pencilContactRelease:NO at:CGPointZero];
++      }
++      else if (pan_with_pencil && pan_last_known &&
++               (pan_action == GHOST_kIOSInputLeftDrag ||
++                pan_action == GHOST_kIOSInputLeftDragAndPan))
++      {
++        UserInputEvent release_info(&pan_last_point, nullptr, nullptr, true);
++        release_info.add_event(UserInputEvent::EventTypes::LEFT_BUTTON_UP);
++        [self generateUserInputEvents:release_info];
++      }
++      pan_with_pencil = false;
++      pan_last_known = false;
++      pan_action = GHOST_kIOSInputNone;
++      GHOST_iosPencilPredictedSet(nullptr, nullptr, nullptr, 0);
++      live_ink_pencil(GHOST_LIVE_INK_UP, current_pencil_touch, nil, window);
++    }
++    [sender setCachedTranslation:translation];
++    orbit_remainder = CGPointZero;
++    orbit_active = true;
++    return;
++  }
++
++  const CGPoint delta = [sender getRelativeTranslation:translation];
++  [sender setCachedTranslation:translation];
++  orbit_remainder.x += delta.x;
++  orbit_remainder.y += delta.y;
++  CGPoint whole = CGPointMake(round(orbit_remainder.x), round(orbit_remainder.y));
++  orbit_remainder.x -= whole.x;
++  orbit_remainder.y -= whole.y;
++  if (whole.x != 0.0 || whole.y != 0.0) {
++    UserInputEvent event_info(&orbit_anchor, &whole, nullptr, false);
++    event_info.add_event(UserInputEvent::EventTypes::PAN_GESTURE);
++    [self generateUserInputEvents:event_info tablet:GHOST_TABLET_DATA_NONE];
++    GHOST_iosPerfWake();
++  }
++}
++
+ - (void)handlePan2f:(GHOSTUIPanGestureRecognizer *)sender
+ {
+   if (sender.state != UIGestureRecognizerStateChanged) {
+@@ -3142,7 +3286,8 @@ static bool pencil_touch_is_contact(UITouch *touch)
+ 
+     /* Generate pan event if translation is non zero. */
+     /* (A running transform's navigation: the same pan, read with Alt held.) */
+-    const int pan_action = CGPointEqualToPoint(relative_translation, CGPointMake(0.0f, 0.0f)) ?
++    const int pan_action = [self pencilIsDown] || active_fingers.count >= 3 || orbit_active ||
++                                   CGPointEqualToPoint(relative_translation, CGPointZero) ?
+                                GHOST_kIOSInputNone :
+                                [self inputAction:GHOST_kIOSGestureTwoFingerDrag
+                                          pointer:GHOST_kIOSPointerFinger
+@@ -3172,7 +3317,7 @@ static bool pencil_touch_is_contact(UITouch *touch)
+ 
+ - (void)handleEdgeSwipe:(UIScreenEdgePanGestureRecognizer *)gesture
+ {
+-  if (gesture.state != UIGestureRecognizerStateEnded) {
++  if (gesture.state != UIGestureRecognizerStateEnded || [self pencilIsDown] || orbit_active) {
+     return;
+   }
+ 
+@@ -3318,7 +3463,12 @@ static bool pencil_touch_is_contact(UITouch *touch)
+                           .UTF8String);
+   }
+   /* Ignore any calls where don't have two touches to work with. */
+-  if ([sender numberOfTouches] < 2) {
++  if ([sender numberOfTouches] != 2 || [self pencilIsDown] || active_fingers.count >= 3 ||
++      orbit_active)
++  {
++    [sender setCachedDistance:0.0];
++    pinch_catch_up = false;
++    pinch_remainder = 0.0;
+     return;
+   }
+ 
+@@ -4523,6 +4673,14 @@ extern "C" bool GHOST_iosBenchKey(
+   return YES;
+ }
+ 
++/* iPadOS reads three-finger drags, pinches and taps as undo, copy and paste, and takes the touches
++ * for them: here three fingers orbit the 3D view (#GHOSTUIWindow's `handleOrbit:`). Text fields
++ * keep the system's gestures while they are edited. */
++- (UIEditingInteractionConfiguration)editingInteractionConfiguration
++{
++  return UIEditingInteractionConfigurationNone;
++}
++
+ - (void)viewDidAppear:(BOOL)animated
+ {
+   [super viewDidAppear:animated];
+diff --git a/release/datafiles/icons_svg/blender.svg b/release/datafiles/icons_svg/blender.svg
+index 0f6af3b0..d5e72472 100644
+--- a/release/datafiles/icons_svg/blender.svg
++++ b/release/datafiles/icons_svg/blender.svg
+@@ -1 +1 @@
+-<svg height="1600" viewBox="0 0 1600 1600" width="1600" xmlns="http://www.w3.org/2000/svg"><path fill="#fff" fill-rule="nonzero" d="M834.29 398.01L834.29 602.81C834.29 619.63 844.47 634.78 860.05 641.13C988.67 693.55 1096.19 787.30 1165.64 907.59C1274.68 1096.47 1209.97 1337.98 1021.09 1447.03C832.22 1556.08 590.70 1491.36 481.66 1302.49C409.31 1177.17 411.29 1022.32 486.82 898.90C496.71 882.75 517.82 877.67 533.97 887.55C550.12 897.44 555.20 918.55 545.31 934.70C482.90 1036.69 481.26 1164.65 541.04 1268.20C631.16 1424.28 830.73 1477.75 986.81 1387.64C1142.88 1297.53 1196.36 1097.96 1106.25 941.88C1044.41 834.78 948.69 751.31 834.17 704.63C792.77 687.76 765.71 647.51 765.71 602.81L765.71 398.01C765.71 379.07 781.06 363.72 800.00 363.72C818.94 363.72 834.29 379.07 834.29 398.01ZM1118.34 297.51C1190.69 422.83 1188.71 577.68 1113.18 701.10C1103.29 717.25 1082.18 722.33 1066.03 712.45C1049.88 702.56 1044.80 681.45 1054.69 665.30C1117.10 563.31 1118.74 435.35 1058.96 331.80C968.84 175.72 769.27 122.25 613.19 212.36C457.12 302.47 403.64 502.04 493.75 658.12C555.59 765.22 651.31 848.69 765.83 895.37C807.23 912.24 834.29 952.49 834.29 997.19L834.29 1201.99C834.29 1220.93 818.94 1236.28 800.00 1236.28C781.06 1236.28 765.71 1220.93 765.71 1201.99L765.71 997.19C765.71 980.37 755.53 965.22 739.95 958.87C611.33 906.45 503.81 812.70 434.36 692.41C325.32 503.53 390.03 262.02 578.91 152.97C767.78 43.92 1009.30 108.64 1118.34 297.51Z"/></svg>
++<svg id="svg2" height="1500" viewBox="0 0 1800 1499.9999" width="1800" xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"><sodipodi:namedview pagecolor="#303030" showgrid="true"><inkscape:grid id="grid5" units="px" spacingx="100" spacingy="100" color="#4772b3" opacity="0.2" visible="true" /></sodipodi:namedview><g id="g2" clip-rule="evenodd" enable-background="new" fill="#fff" stroke-linejoin="round" stroke-miterlimit="1.41421" transform="matrix(28.215572 0 0 28.232947 -5925.9322 10252.77)"><path id="path1" d="m243.08267-333.67977c.106-1.891 1.032-3.557 2.429-4.738 1.37-1.16 3.214-1.869 5.226-1.869 2.01 0 3.854.709 5.225 1.869 1.396 1.181 2.322 2.847 2.429 4.736.106 1.943-.675 3.748-2.045 5.086-1.397 1.361-3.384 2.215-5.609 2.215s-4.216-.854-5.612-2.215c-1.371-1.338-2.15-3.143-2.043-5.084z" fill="#fff"/><path id="path2" d="m230.94-329.894c.013.74.249 2.178.603 3.301.744 2.377 2.006 4.576 3.762 6.514 1.802 1.992 4.021 3.592 6.584 4.728 2.694 1.193 5.613 1.801 8.645 1.796 3.027-.004 5.946-.624 8.64-1.826 2.563-1.147 4.78-2.754 6.579-4.747 1.755-1.946 3.015-4.149 3.761-6.526.375-1.201.612-2.42.707-3.643.093-1.205.054-2.412-.117-3.618-.334-2.35-1.147-4.555-2.399-6.565-1.145-1.847-2.621-3.464-4.376-4.825l.004-.003-17.711-13.599c-.016-.012-.029-.025-.046-.036-1.162-.892-3.116-.889-4.394.005-1.292.904-1.44 2.399-.29 3.342l-.005.005 7.387 6.01506-22.515.024h-.03c-1.861.002-3.65 1.21494-4.004 2.75794-.364 1.572.9 2.876 2.835 2.883l-.003.007 11.412-.022-20.364 15.631c-.026.019-.054.039-.078.058-1.921 1.471-2.542 3.917-1.332 5.465 1.228 1.574 3.839 1.577 5.78.009l11.114-9.096s-.162 1.228-.149 1.965zm28.79015 4.112c-2.29 2.333-5.496 3.656-8.965 3.663-3.474.006-6.68-1.305-8.97-3.634-1.119-1.135-1.941-2.441-2.448-3.832-.497-1.367-.69-2.818-.562-4.282.121-1.431.547-2.796 1.227-4.031.668-1.214 1.588-2.311 2.724-3.239 2.226-1.814 5.06-2.796 8.024-2.8 2.967-.004 5.799.969 8.027 2.777 1.134.924 2.053 2.017 2.721 3.229.683 1.234 1.106 2.594 1.232 4.029.126 1.462-.067 2.911-.564 4.279-.508 1.395-1.327 2.701-2.446 3.841z"/></g></svg>
+\ No newline at end of file
+diff --git a/release/datafiles/icons_svg/blender_logo_large.svg b/release/datafiles/icons_svg/blender_logo_large.svg
+index 0f6af3b0..5aa89eba 100644
+--- a/release/datafiles/icons_svg/blender_logo_large.svg
++++ b/release/datafiles/icons_svg/blender_logo_large.svg
+@@ -1 +1 @@
+-<svg height="1600" viewBox="0 0 1600 1600" width="1600" xmlns="http://www.w3.org/2000/svg"><path fill="#fff" fill-rule="nonzero" d="M834.29 398.01L834.29 602.81C834.29 619.63 844.47 634.78 860.05 641.13C988.67 693.55 1096.19 787.30 1165.64 907.59C1274.68 1096.47 1209.97 1337.98 1021.09 1447.03C832.22 1556.08 590.70 1491.36 481.66 1302.49C409.31 1177.17 411.29 1022.32 486.82 898.90C496.71 882.75 517.82 877.67 533.97 887.55C550.12 897.44 555.20 918.55 545.31 934.70C482.90 1036.69 481.26 1164.65 541.04 1268.20C631.16 1424.28 830.73 1477.75 986.81 1387.64C1142.88 1297.53 1196.36 1097.96 1106.25 941.88C1044.41 834.78 948.69 751.31 834.17 704.63C792.77 687.76 765.71 647.51 765.71 602.81L765.71 398.01C765.71 379.07 781.06 363.72 800.00 363.72C818.94 363.72 834.29 379.07 834.29 398.01ZM1118.34 297.51C1190.69 422.83 1188.71 577.68 1113.18 701.10C1103.29 717.25 1082.18 722.33 1066.03 712.45C1049.88 702.56 1044.80 681.45 1054.69 665.30C1117.10 563.31 1118.74 435.35 1058.96 331.80C968.84 175.72 769.27 122.25 613.19 212.36C457.12 302.47 403.64 502.04 493.75 658.12C555.59 765.22 651.31 848.69 765.83 895.37C807.23 912.24 834.29 952.49 834.29 997.19L834.29 1201.99C834.29 1220.93 818.94 1236.28 800.00 1236.28C781.06 1236.28 765.71 1220.93 765.71 1201.99L765.71 997.19C765.71 980.37 755.53 965.22 739.95 958.87C611.33 906.45 503.81 812.70 434.36 692.41C325.32 503.53 390.03 262.02 578.91 152.97C767.78 43.92 1009.30 108.64 1118.34 297.51Z"/></svg>
++<svg id="svg13" clip-rule="evenodd" fill-rule="evenodd" height="1600" stroke-linejoin="round" stroke-miterlimit="1.41421" viewBox="0 0 5236.3638 1600" width="5236.3638" xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"><sodipodi:namedview pagecolor="#303030" showgrid="true"><inkscape:grid id="grid5" units="px" spacingx="100" spacingy="100" color="#4772b3" opacity="0.2" visible="true" /></sodipodi:namedview><g id="logo" clip-rule="evenodd" fill-rule="evenodd" stroke-linejoin="round" stroke-miterlimit="1.41421" transform="matrix(2.8213013 0 0 2.9510891 -223.57633 -1941.9237)"><g id="blender_white" fill="none"><path id="path1" clip-rule="evenodd" d="m387.513-348.729s-117.336 0-120.645 0c-.074-.057-.141-.126-.212-.181-.018-.017-17.749-13.638-18.282-14.05-.031-.023-.061-.046-.061-.046-2.841-2.175-7.061-2.221-10.052-.125-1.871 1.309-2.995 3.289-3.079 5.431-.002.085-.007.171-.007.258 0 1.111.295 2.184.828 3.148-5.49.005-11.012.011-11.012.011-4.118.003-7.842 2.781-8.692 6.462-.121.528-.182 1.06-.182 1.588 0 1.54.512 3.033 1.481 4.259 1.091 1.371 2.665 2.294 4.461 2.654-5.187 3.983-10.37 7.96-10.375 7.965-.037.027-.067.052-.093.069-2.08 1.598-3.45 3.912-3.76 6.348-.046.357-.068.711-.068 1.062 0 1.754.56 3.422 1.622 4.785 1.293 1.654 3.201 2.704 5.374 2.951 2.49.288 5.11-.51 7.183-2.186.013-.01 2.58-2.115 5.287-4.329.993 2.397 2.386 4.619 4.186 6.606 2.316 2.559 5.131 4.581 8.362 6.011 3.396 1.505 7.035 2.265 10.817 2.256 3.785-.007 7.422-.776 10.813-2.29 3.238-1.449 6.047-3.478 8.354-6.033.339-.378.651-.776.963-1.176h116.789c9.226 0 16.723-7.053 16.723-15.722 0-8.671-7.497-15.726-16.723-15.726z" stroke-linejoin="round" stroke-miterlimit="1.41421" transform="matrix(9.3753293 0 0 8.9629942 -1861.0917 3942.8175)"/></g><g><g id="blender_logo_blue" fill="#ffffff"><path id="text10" clip-rule="evenodd" d="m2258.6147 768.86279q0 8.74024-6.2011 14.94141-6.1768 6.17676-14.917 6.17676-8.7403 0-14.9414-6.17676-6.1768-6.20117-6.1768-14.94141 0-8.74023 6.1768-14.91699 6.2011-6.20117 14.9414-6.20117 8.7402 0 14.917 6.20117 6.2011 6.17676 6.2011 14.91699zm-4.6386 0q0-6.81152-4.834-11.69433-4.8096-4.90723-11.6211-4.90723-6.8115 0-11.6455 4.90723-4.8096 4.88281-4.8096 11.69433 0 6.81153 4.8096 11.71875 4.834 4.88282 11.6455 4.88282 6.8115 0 11.6211-4.88282 4.834-4.90722 4.834-11.71875zm-4.6143 10.00977h-6.6162l-6.3721-7.71485h-2.0996v7.71485h-5.1758v-21.02051h7.9834q2.2217 0 3.5645.1709 1.3428.1709 2.6611.87891 1.4405.80566 2.0996 1.95312.6836 1.14746.6836 2.85645 0 2.29492-1.2939 3.78418-1.294 1.48925-3.3692 2.31933zm-9.0332-14.77051q0-.65918-.293-1.19629-.2685-.56152-.9277-.90332-.6103-.3418-1.416-.41504-.7813-.0977-1.7822-.0977h-1.6358v5.93261h1.2451q1.294 0 2.2217-.1709.9278-.19531 1.4893-.63476.5615-.41504.8301-1.02539.2685-.61035.2685-1.48926z" fill-rule="evenodd" stroke-linejoin="round" stroke-miterlimit="1.41421" transform="matrix(.95713393 0 0 .91503835 -304.87922 183.54967)"/><g fill-rule="nonzero" transform="matrix(9.3753293 0 0 8.9629942 -1861.0917 3942.8175)"><path id="rect5" d="m273.55408-344.804v20.86091h4.82696v-1.44383c1.358 1.359 3.12105 1.96489 5.52005 1.96489 5.23098 0 8.81285-3.35302 8.81285-8.146 0-4.889-3.61295-8.15095-8.89995-8.15095-2.45698 0-4.21995.71703-5.43295 2.02403v-5.865zm84.14695 0-4.82502 1.24405v5.865c-1.219-1.307-2.98311-2.02403-5.43511-2.02403-5.28998 0-8.90188 3.26195-8.90188 8.15095 0 4.79298 3.58702 8.146 8.815 8.146 2.397 0 4.15699-.60589 5.52199-1.96489v1.44383h4.82502zm-63.79401 1.24405v19.61686h4.79491v-19.61686zm74.34487 3.45496c-5.83598 0-9.36488 3.24108-9.36488 8.32406 0 5.114 3.5839 8.34987 9.36488 8.34987 3.469 0 6.15919-1.18905 7.81719-3.27905l-4.033-2.32488c-.577 1.414-1.93719 2.25091-3.78419 2.25091-2.313 0-3.86978-1.44384-3.93278-3.72484h13.2968v-.67117c0-5.71398-3.35402-8.9249-9.36402-8.9249zm-58.9978.008c-5.83898 0-9.36101 3.24215-9.36101 8.32513 0 5.114 3.58203 8.34987 9.36101 8.34987 3.468 0 6.15984-1.18497 7.82084-3.27797l-4.033-2.32595c-.578 1.418-1.93684 2.25499-3.78784 2.25499-2.309 0-3.87006-1.44802-3.93106-3.73h13.29401v-.66708c0-5.717-3.35297-8.92899-9.36295-8.92899zm79.08989.0331c-1.739 0-3.26798.86595-4.71298 2.60595v-.89008h-4.82502v14.40496h4.82502v-6.96582c0-3.146 1.73101-4.99599 4.53599-4.99599.55 0 1.06808-.00014 1.53308.0609v-4.10698c-.577-.057-1.01109-.1129-1.35609-.1129zm-57.64301.14086c-2.31198 0-4.36206.92115-6.06906 2.74315v-1.16814h-4.82201v14.40496h4.82201v-7.68193c0-2.775 1.73605-4.42804 4.51105-4.42804 2.74598 0 3.37495 1.44414 3.37495 4.57212v7.53785h4.8291v-8.57889c0-2.054-.057-3.61712-.92599-4.91212-1.041-1.568-3.05705-2.48896-5.72005-2.48896zm37.66511 3.05905c2.256 0 3.72996 1.20998 3.90096 3.11798h-7.79998c.171-1.908 1.64604-3.11798 3.89902-3.11798zm-58.99199.009c2.25198 0 3.72582 1.20998 3.8988 3.11798h-7.80492c.176-1.908 1.65112-3.11798 3.90612-3.11798zm-26.42717.89396c2.804 0 4.56718 1.70008 4.56718 4.45406 0 2.714-1.79118 4.41493-4.56718 4.41493-2.774 0-4.56588-1.76091-4.56588-4.44589 0-2.693 1.79188-4.4231 4.56588-4.4231zm65.35912 0c2.776 0 4.56997 1.7301 4.56997 4.4231 0 2.68498-1.79397 4.44589-4.56997 4.44589-2.778 0-4.57212-1.70093-4.57212-4.41493 0-2.75398 1.77012-4.45406 4.57212-4.45406z"/><path id="path2" clip-rule="evenodd" d="m243.13-333.715c.106-1.891 1.032-3.557 2.429-4.738 1.37-1.16 3.214-1.869 5.226-1.869 2.01 0 3.854.709 5.225 1.869 1.396 1.181 2.322 2.847 2.429 4.736.106 1.943-.675 3.748-2.045 5.086-1.397 1.361-3.384 2.215-5.609 2.215s-4.216-.854-5.612-2.215c-1.371-1.338-2.15-3.143-2.043-5.084z" stroke-linejoin="round" stroke-miterlimit="1.41421"/></g></g><g id="blender_logo_orange" fill="#ffffff"><path id="path3" clip-rule="evenodd" d="m230.94-329.894c.013.74.249 2.178.603 3.301.744 2.377 2.006 4.576 3.762 6.514 1.802 1.992 4.021 3.592 6.584 4.728 2.694 1.193 5.613 1.801 8.645 1.796 3.027-.004 5.946-.624 8.64-1.826 2.563-1.147 4.78-2.754 6.579-4.747 1.755-1.946 3.015-4.149 3.761-6.526.375-1.201.612-2.42.707-3.643.093-1.205.054-2.412-.117-3.618-.334-2.35-1.147-4.555-2.399-6.565-1.145-1.847-2.621-3.464-4.376-4.825l.004-.003-17.711-13.599c-.016-.012-.029-.025-.046-.036-1.162-.892-3.116-.889-4.394.005-1.292.904-1.44 2.399-.29 3.342l-.005.005 7.387 6.007-22.515.024c-.011 0-.022 0-.03 0-1.861.002-3.65 1.223-4.004 2.766-.364 1.572.9 2.876 2.835 2.883l-.003.007 11.412-.022-20.364 15.631c-.026.019-.054.039-.078.058-1.921 1.471-2.542 3.917-1.332 5.465 1.228 1.574 3.839 1.577 5.78.009l11.114-9.096s-.162 1.228-.149 1.965zm28.559 4.112c-2.29 2.333-5.496 3.656-8.965 3.663-3.474.006-6.68-1.305-8.97-3.634-1.119-1.135-1.941-2.441-2.448-3.832-.497-1.367-.69-2.818-.562-4.282.121-1.431.547-2.796 1.227-4.031.668-1.214 1.588-2.311 2.724-3.239 2.226-1.814 5.06-2.796 8.024-2.8 2.967-.004 5.799.969 8.027 2.777 1.134.924 2.053 2.017 2.721 3.229.683 1.234 1.106 2.594 1.232 4.029.126 1.462-.067 2.911-.564 4.279-.508 1.395-1.327 2.701-2.446 3.841z"  fill-rule="nonzero" stroke-linejoin="round" stroke-miterlimit="1.41421" transform="matrix(9.3753293 0 0 8.9629942 -1861.0917 3942.8175)"/></g></g></g></svg>
+\ No newline at end of file
+diff --git a/release/datafiles/icons_svg/sharit_mark.svg b/release/datafiles/icons_svg/sharit_mark.svg
+index d8bb80e3..1e55e9c6 100644
+--- a/release/datafiles/icons_svg/sharit_mark.svg
++++ b/release/datafiles/icons_svg/sharit_mark.svg
+@@ -1 +1 @@
+-<svg height="1600" viewBox="0 0 1600 1600" width="1600" xmlns="http://www.w3.org/2000/svg"><path fill="#ffb02b" fill-rule="nonzero" d="M834.29 398.01L834.29 602.81C834.29 619.63 844.47 634.78 860.05 641.13C988.67 693.55 1096.19 787.30 1165.64 907.59C1274.68 1096.47 1209.97 1337.98 1021.09 1447.03C832.22 1556.08 590.70 1491.36 481.66 1302.49C409.31 1177.17 411.29 1022.32 486.82 898.90C496.71 882.75 517.82 877.67 533.97 887.55C550.12 897.44 555.20 918.55 545.31 934.70C482.90 1036.69 481.26 1164.65 541.04 1268.20C631.16 1424.28 830.73 1477.75 986.81 1387.64C1142.88 1297.53 1196.36 1097.96 1106.25 941.88C1044.41 834.78 948.69 751.31 834.17 704.63C792.77 687.76 765.71 647.51 765.71 602.81L765.71 398.01C765.71 379.07 781.06 363.72 800.00 363.72C818.94 363.72 834.29 379.07 834.29 398.01ZM1118.34 297.51C1190.69 422.83 1188.71 577.68 1113.18 701.10C1103.29 717.25 1082.18 722.33 1066.03 712.45C1049.88 702.56 1044.80 681.45 1054.69 665.30C1117.10 563.31 1118.74 435.35 1058.96 331.80C968.84 175.72 769.27 122.25 613.19 212.36C457.12 302.47 403.64 502.04 493.75 658.12C555.59 765.22 651.31 848.69 765.83 895.37C807.23 912.24 834.29 952.49 834.29 997.19L834.29 1201.99C834.29 1220.93 818.94 1236.28 800.00 1236.28C781.06 1236.28 765.71 1220.93 765.71 1201.99L765.71 997.19C765.71 980.37 755.53 965.22 739.95 958.87C611.33 906.45 503.81 812.70 434.36 692.41C325.32 503.53 390.03 262.02 578.91 152.97C767.78 43.92 1009.30 108.64 1118.34 297.51Z"/></svg>
++<svg id="svg2" height="1500" viewBox="0 0 1800 1499.9999" width="1800" xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"><sodipodi:namedview pagecolor="#303030" showgrid="true"><inkscape:grid id="grid5" units="px" spacingx="100" spacingy="100" color="#4772b3" opacity="0.2" visible="true" /></sodipodi:namedview><g id="g2" clip-rule="evenodd" enable-background="new" fill="#e87d0d" stroke-linejoin="round" stroke-miterlimit="1.41421" transform="matrix(28.215572 0 0 28.232947 -5925.9322 10252.77)"><path id="path1" d="m243.08267-333.67977c.106-1.891 1.032-3.557 2.429-4.738 1.37-1.16 3.214-1.869 5.226-1.869 2.01 0 3.854.709 5.225 1.869 1.396 1.181 2.322 2.847 2.429 4.736.106 1.943-.675 3.748-2.045 5.086-1.397 1.361-3.384 2.215-5.609 2.215s-4.216-.854-5.612-2.215c-1.371-1.338-2.15-3.143-2.043-5.084z" fill="#e87d0d"/><path id="path2" d="m230.94-329.894c.013.74.249 2.178.603 3.301.744 2.377 2.006 4.576 3.762 6.514 1.802 1.992 4.021 3.592 6.584 4.728 2.694 1.193 5.613 1.801 8.645 1.796 3.027-.004 5.946-.624 8.64-1.826 2.563-1.147 4.78-2.754 6.579-4.747 1.755-1.946 3.015-4.149 3.761-6.526.375-1.201.612-2.42.707-3.643.093-1.205.054-2.412-.117-3.618-.334-2.35-1.147-4.555-2.399-6.565-1.145-1.847-2.621-3.464-4.376-4.825l.004-.003-17.711-13.599c-.016-.012-.029-.025-.046-.036-1.162-.892-3.116-.889-4.394.005-1.292.904-1.44 2.399-.29 3.342l-.005.005 7.387 6.01506-22.515.024h-.03c-1.861.002-3.65 1.21494-4.004 2.75794-.364 1.572.9 2.876 2.835 2.883l-.003.007 11.412-.022-20.364 15.631c-.026.019-.054.039-.078.058-1.921 1.471-2.542 3.917-1.332 5.465 1.228 1.574 3.839 1.577 5.78.009l11.114-9.096s-.162 1.228-.149 1.965zm28.79015 4.112c-2.29 2.333-5.496 3.656-8.965 3.663-3.474.006-6.68-1.305-8.97-3.634-1.119-1.135-1.941-2.441-2.448-3.832-.497-1.367-.69-2.818-.562-4.282.121-1.431.547-2.796 1.227-4.031.668-1.214 1.588-2.311 2.724-3.239 2.226-1.814 5.06-2.796 8.024-2.8 2.967-.004 5.799.969 8.027 2.777 1.134.924 2.053 2.017 2.721 3.229.683 1.234 1.106 2.594 1.232 4.029.126 1.462-.067 2.911-.564 4.279-.508 1.395-1.327 2.701-2.446 3.841z"/></g></svg>
+\ No newline at end of file
+diff --git a/release/ios/Blender.app/Info.plist b/release/ios/Blender.app/Info.plist
+index 0d6d0ae0..57a874de 100644
+--- a/release/ios/Blender.app/Info.plist
++++ b/release/ios/Blender.app/Info.plist
+@@ -80,6 +80,8 @@
+ 	<true/>
+ 	<key>NSBluetoothAlwaysUsageDescription</key>
+ 	<string>Used to connect Nintendo Switch 2 controllers, so you can navigate the 3D Viewport with them.</string>
++	<key>NSLocalNetworkUsageDescription</key>
++	<string>Lets Blender on your computer share its scene live with this iPad over Wi-Fi. The USB cable does not need it.</string>
+ 	<key>NSPhotoLibraryAddUsageDescription</key>
+ 	<string>Lets you save your renders to your photo library.</string>
+ 	<key>NSHighResolutionCapable</key>
+diff --git a/scripts/modules/addon_utils.py b/scripts/modules/addon_utils.py
+index 37403aee..bb15572f 100644
+--- a/scripts/modules/addon_utils.py
++++ b/scripts/modules/addon_utils.py
+@@ -829,7 +829,7 @@ def _sharit_enable_error_sentence(module_name, ex):
+         if ex.name == module_name:
+             return start + "its files could not be found."
+         if not (ex.name + ".").startswith(module_name + "."):
+-            return start + "it needs the Python module \u201c{:s}\u201d, which -=S=- doesn\u2019t include.".format(
++            return start + "it needs the Python module \u201c{:s}\u201d, which Blender for iPad doesn\u2019t include.".format(
+                 ex.name.partition(".")[0])
+     first = next((line.strip() for line in text.splitlines() if line.strip()), "") or type(ex).__name__
+     return start + _sharit_scrub(first, module_name, name).rstrip(".") + "."
+diff --git a/scripts/startup/bl_operators/wm.py b/scripts/startup/bl_operators/wm.py
+index 9164ce8b..d2257e47 100644
+--- a/scripts/startup/bl_operators/wm.py
++++ b/scripts/startup/bl_operators/wm.py
+@@ -1141,37 +1141,6 @@ SHARIT_GUIDE_URL = SHARIT_PROJECT_URL + "/blob/main/doc/ipad/guide/README.md"
+ # in #welcome.
+ SHARIT_DISCORD_URL = "https://discord.gg/c8CR9DxADM"
+ 
+-# SHARiT's donation page (Preferences > Donate): the project's Stripe Payment Link, opened in
+-# Safari by wm.url_open. The only place it is kept; while it is empty the Donate button is greyed
+-# out.
+-SHARIT_DONATE_URL = "https://buy.stripe.com/28E4gz2j55w1cJS1kn8k800"
+-
+-
+-def _sharit_support_label():
+-    # -=S=-: what supporting it is called ("Buy Me Coffee"), the Preferences section's own name
+-    # (`BLI_sharit_support.hh` through `rna_userdef.cc`).
+-    try:
+-        return bpy.types.Preferences.bl_rna.properties["active_section"].enum_items["DONATE"].name
+-    except (AttributeError, KeyError):
+-        return "Buy Me Coffee"
+-
+-
+-class WM_OT_sharit_support_open(Operator):
+-    """Open the page to support -=S=- in the web browser"""
+-    # -=S=- (12-07): the Buy Me Coffee button of Touch's native Preferences: the link above, by
+-    # wm.url_open; not available (greyed out) while there is no link.
+-    bl_idname = "wm.sharit_support_open"
+-    bl_label = _sharit_support_label()
+-    bl_options = {'INTERNAL'}
+-
+-    @classmethod
+-    def poll(cls, _context):
+-        return bool(SHARIT_DONATE_URL)
+-
+-    def execute(self, _context):
+-        return bpy.ops.wm.url_open(url=SHARIT_DONATE_URL)
+-
+-
+ class WM_OT_url_open_preset(Operator):
+     """Open a preset website in the web browser"""
+     bl_idname = "wm.url_open_preset"
+@@ -1239,14 +1208,14 @@ class WM_OT_url_open_preset(Operator):
+          "https://extensions.blender.org/"),
+ 
+         # SHARiT's own pages.
+-        (('SHARIT', iface_("-=S=- Website"),
++        (('SHARIT', iface_("Port Website"),
+           tip_("The app's website")),
+          SHARIT_WEBSITE_URL),
+-        (('SHARIT_GUIDE', iface_("-=S=- Guide"),
++        (('SHARIT_GUIDE', iface_("iPad Guide"),
+           tip_("What is different from Blender, the icons, gestures, Pencil, controller and keyboard")),
+          SHARIT_GUIDE_URL),
+-        (('SHARIT_DISCORD', iface_("-=S=- Discord"),
+-          tip_("Join the -=S=- community on Discord: news, help, bug reports and ideas")),
++        (('SHARIT_DISCORD', iface_("Port Community"),
++          tip_("Join the iPad port's community on Discord: news, help, bug reports and ideas")),
+          SHARIT_DISCORD_URL),
+         (('SHARIT_SOURCE', iface_("Source Code"),
+           tip_("The complete source code, under the GNU GPL")),
+@@ -3703,8 +3672,8 @@ class WM_MT_splash(Menu):
+             col2_title.label(text="Getting Started")
+ 
+             col2.operator("wm.url_open_preset", text="Blender Manual", icon='URL').type = 'MANUAL'
+-            col2.operator("wm.url_open_preset", text="-=S=- Website", icon='URL').type = 'SHARIT'
+-            col2.operator("wm.url_open_preset", text="-=S=- Guide", icon='URL').type = 'SHARIT_GUIDE'
++            col2.operator("wm.url_open_preset", text="Port Website", icon='URL').type = 'SHARIT'
++            col2.operator("wm.url_open_preset", text="iPad Guide", icon='URL').type = 'SHARIT_GUIDE'
+             col2.operator("wm.url_open_preset", text="Report a Bug", icon='URL').type = 'BUG'
+ 
+         col_sep = layout.column()
+@@ -3722,7 +3691,7 @@ class WM_MT_splash(Menu):
+ 
+         col2 = split.column()
+ 
+-        col2.operator("wm.url_open_preset", text="-=S=- Guide", icon='URL').type = 'SHARIT_GUIDE'
++        col2.operator("wm.url_open_preset", text="iPad Guide", icon='URL').type = 'SHARIT_GUIDE'
+         col2.operator("wm.url_open_preset", text="What's New in Blender", icon='URL').type = 'RELEASE_NOTES'
+         col2.operator("wm.url_open_preset", text="Source Code", icon='URL').type = 'SHARIT_SOURCE'
+ 
+@@ -3782,8 +3751,8 @@ class WM_MT_splash_about(Menu):
+         col.separator(factor=2.0)
+         col.operator("wm.url_open_preset", text="Blender Credits", icon='URL').type = 'CREDITS'
+         col.operator("wm.url_open_preset", text="What's New in Blender", icon='URL').type = 'RELEASE_NOTES'
+-        col.operator("wm.url_open_preset", text="-=S=- Website", icon='URL').type = 'SHARIT'
+-        col.operator("wm.url_open_preset", text="-=S=- Guide", icon='URL').type = 'SHARIT_GUIDE'
++        col.operator("wm.url_open_preset", text="Port Website", icon='URL').type = 'SHARIT'
++        col.operator("wm.url_open_preset", text="iPad Guide", icon='URL').type = 'SHARIT_GUIDE'
+ 
+ 
+ class WM_MT_region_toggle_pie(Menu):
+@@ -4027,7 +3996,6 @@ classes = (
+     WM_OT_owner_disable,
+     WM_OT_owner_enable,
+     WM_OT_url_open,
+-    WM_OT_sharit_support_open,
+     WM_OT_url_open_preset,
+     WM_OT_tool_set_by_id,
+     WM_OT_tool_set_by_id_hold,
+diff --git a/scripts/startup/bl_ui/space_topbar.py b/scripts/startup/bl_ui/space_topbar.py
+index 8e6ec9bf..601ba64b 100644
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -181,7 +181,7 @@ class TOPBAR_MT_editor_menus(Menu):
+         if getattr(context.area, "show_menus", False):
+             layout.menu("TOPBAR_MT_blender", text="", icon='BLENDER')
+         else:
+-            layout.menu("TOPBAR_MT_blender", text="-=S=-")
++            layout.menu("TOPBAR_MT_blender", text="Blender")
+ 
+         layout.menu("TOPBAR_MT_file")
+         layout.menu("TOPBAR_MT_edit")
+@@ -196,7 +196,7 @@ class TOPBAR_MT_editor_menus(Menu):
+ 
+ 
+ class TOPBAR_MT_blender(Menu):
+-    bl_label = "-=S=-"
++    bl_label = "Blender"
+ 
+     def draw(self, context):
+         layout = self.layout
+@@ -442,7 +442,7 @@ class TOPBAR_MT_file_defaults(Menu):
+         layout.operator("wm.save_homefile")
+         if app_template:
+             display_name = bpy.path.display_name(iface_(app_template))
+-            props = layout.operator("wm.read_factory_settings", text="Load Factory -=S=- Settings")
++            props = layout.operator("wm.read_factory_settings", text="Load Factory Blender Settings")
+             props.app_template = app_template
+             props = layout.operator(
+                 "wm.read_factory_settings",
+@@ -853,10 +853,10 @@ class TOPBAR_MT_help(Menu):
+         show_developer = context.preferences.view.show_developer_ui
+ 
+         # SHARiT: Blender's own pages are labeled as Blender's; support goes to SHARiT, not blender.org.
+-        layout.operator("wm.url_open_preset", text="-=S=- Guide", icon='URL').type = 'SHARIT_GUIDE'
++        layout.operator("wm.url_open_preset", text="iPad Guide", icon='URL').type = 'SHARIT_GUIDE'
+         layout.operator("wm.url_open_preset", text="Blender Manual", icon='URL').type = 'MANUAL'
+-        layout.operator("wm.url_open_preset", text="-=S=- Website").type = 'SHARIT'
+-        layout.operator("wm.url_open_preset", text="-=S=- Discord").type = 'SHARIT_DISCORD'
++        layout.operator("wm.url_open_preset", text="Port Website").type = 'SHARIT'
++        layout.operator("wm.url_open_preset", text="Port Community").type = 'SHARIT_DISCORD'
+         layout.operator("wm.url_open_preset", text="Source Code").type = 'SHARIT_SOURCE'
+         layout.operator("wm.url_open_preset", text="Blender Release Notes").type = 'RELEASE_NOTES'
+ 
+diff --git a/scripts/startup/bl_ui/space_userpref.py b/scripts/startup/bl_ui/space_userpref.py
+index f89fdb24..399baa3d 100644
+--- a/scripts/startup/bl_ui/space_userpref.py
++++ b/scripts/startup/bl_ui/space_userpref.py
+@@ -141,7 +141,7 @@ class USERPREF_MT_save_load(Menu):
+         app_template = prefs.app_template
+         if app_template:
+             display_name = bpy.path.display_name(iface_(app_template))
+-            layout.operator("wm.read_factory_userpref", text="Load Factory -=S=- Preferences")
++            layout.operator("wm.read_factory_userpref", text="Load Factory Blender Preferences")
+             props = layout.operator(
+                 "wm.read_factory_userpref",
+                 text=iface_("Load Factory {:s} Preferences").format(display_name),
+@@ -3275,48 +3275,6 @@ class USERPREF_PT_experimental_tweaks(ExperimentalPanel, Panel):
+ 
+ """
+ 
+-# -----------------------------------------------------------------------------
+-# Donate Panel (SHARiT)
+-
+-def _sharit_support_label():
+-    """What supporting -=S=- is called ("Buy Me Coffee"): the Preferences section's own name
+-    (`rna_userdef.cc`, from `BLI_sharit_support.hh`)."""
+-    items = bpy.types.Preferences.bl_rna.properties["active_section"].enum_items
+-    return items["DONATE"].name if "DONATE" in items else "Buy Me Coffee"
+-
+-
+-class USERPREF_PT_donate(CenterAlignMixIn, Panel):
+-    bl_space_type = 'PREFERENCES'
+-    bl_region_type = 'WINDOW'
+-    bl_context = "donate"
+-    bl_label = "Support -=S=-"
+-
+-    def draw_centered(self, _context, layout):
+-        # The link lives in one place (`bl_operators.wm`), read at each draw.
+-        from bl_operators.wm import SHARIT_DONATE_URL
+-
+-        layout.label(text="-=S=- is free and open source. If it helps your work, you can support its development.")
+-        row = layout.row()
+-        # A page in Safari (wm.url_open); greyed out while there is no link yet.
+-        row.enabled = bool(SHARIT_DONATE_URL)
+-        # -=S=- (the user, 12-07): "Buy Me Coffee", not "Donate"; the words live in one place
+-        # (`BLI_sharit_support.hh`), read here from the section's own name.
+-        label = _sharit_support_label()
+-        row.operator("wm.url_open", text=label, icon='FUND').url = SHARIT_DONATE_URL
+-        # Apple Pay, a second way: only in a build with it (WITH_SHARIT_APPLE_PAY), its merchant ID
+-        # and server set, on a device that can pay (the operator's poll). It opens SHARiT's sheet,
+-        # where Apple's own Tip button is; this row names it in words only.
+-        if self._apple_pay_ready():
+-            layout.operator("sharit.donate_apple_pay", text=label + " with Apple Pay\u2026")
+-
+-    @staticmethod
+-    def _apple_pay_ready():
+-        try:
+-            return bpy.ops.sharit.donate_apple_pay.poll()
+-        except (AttributeError, KeyError, RuntimeError):
+-            # (A build without Apple Pay has no such operator.)
+-            return False
+-
+ 
+ # -----------------------------------------------------------------------------
+ # Class Registration
+@@ -3443,7 +3401,6 @@ classes = (
+ 
+     USERPREF_PT_developer_tools,
+ 
+-    USERPREF_PT_donate,
+ 
+     # UI lists
+     USERPREF_UL_extension_repos,
+diff --git a/scripts/startup/blender_live_default.py b/scripts/startup/blender_live_default.py
+new file mode 100644
+index 00000000..d786f3a6
+--- /dev/null
++++ b/scripts/startup/blender_live_default.py
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Sur l'iPad, Blender Live est activé d'office (il ne consomme rien tant qu'il n'est pas lancé)."""
++
++import platform
++import sys
++
++import bpy
++
++
++def _enable():
++    import addon_utils
++    if "blender_live" not in bpy.context.preferences.addons:
++        addon_utils.enable("blender_live", default_set=True)
++
++
++def register():
++    if sys.platform == 'ios' or platform.machine().startswith(("iPhone", "iPad")):
++        bpy.app.timers.register(_enable, first_interval=0.0, persistent=True)
++
++
++def unregister():
++    pass
+diff --git a/source/blender/blenloader/intern/writefile.cc b/source/blender/blenloader/intern/writefile.cc
+index 24a133cf..c3973fd1 100644
+--- a/source/blender/blenloader/intern/writefile.cc
++++ b/source/blender/blenloader/intern/writefile.cc
+@@ -2163,7 +2163,7 @@ static bool BLO_write_file_impl(Main *mainvar,
+     if (U.versions > 0) {
+       BKE_reportf(reports,
+                   RPT_WARNING,
+-                  "No backup (.blend1) of %s: only the file itself is open to -=S=-, not its "
++                  "No backup (.blend1) of %s: only the file itself is open to Blender, not its "
+                   "folder",
+                   BLI_path_basename(filepath));
+     }
+diff --git a/source/blender/editors/sharit/sharit_app_mark.cc b/source/blender/editors/sharit/sharit_app_mark.cc
+index 5659d32d..ea5cb658 100644
+--- a/source/blender/editors/sharit/sharit_app_mark.cc
++++ b/source/blender/editors/sharit/sharit_app_mark.cc
+@@ -5,93 +5,43 @@
+ /** \file
+  * \ingroup editors
+  *
+- * The S on -=S=-'s app menu: the mark as made official 2026-12-09 (the rounded S, solid
+- * #FFB02B), drawn with Core Graphics at the size it is shown, so its edges stay sharp.
+- *
+- * The geometry is the mark's own (the numbers of `release/ios/branding/s_mark.svg`): two
+- * strokes of one width with round ends, each a circle for its loop, a larger arc that runs into
+- * the middle, a rounded corner and a straight stem. The lower stroke is the upper one turned
+- * half a turn about the centre. Units are the mark's, y down, centre at 0.
++ * Blender's logo on the app menu, rasterized from `sharit_mark.svg` at the size it is shown, so
++ * its edges stay sharp.
+  */
+ 
+-#include <cmath>
++#include <algorithm>
++#include <cstring>
++
++#include "IMB_imbuf.hh"
++#include "IMB_imbuf_types.hh"
+ 
+-#include <CoreGraphics/CoreGraphics.h>
++#include "UI_interface_icons.hh"
++#include "UI_resources.hh"
+ 
+ #include "ED_sharit_mark.hh"
+ 
+ namespace blender::ed::sharit {
+ 
+-/* The interface's yellow (SKTheme menuHighlightContent). */
+-static const CGFloat mark_yellow[4] = {1.0, 0xB0 / 255.0, 0x2B / 255.0, 1.0};
+-
+-static constexpr CGFloat line_w = 58.0;   /* Stroke width. */
+-static constexpr CGFloat loop_r = 305.0;  /* Loop radius (centre line). */
+-static constexpr CGFloat loop_cy = 258.0; /* Loop centre, above the middle. */
+-static constexpr CGFloat loop_cx = 20.0;  /* Loop centre, left of the stem. */
+-static constexpr CGFloat stem_end = 340.0;
+-static constexpr CGFloat corner_r = 64.0;        /* The corner where the arc meets the stem. */
+-static constexpr CGFloat bend_r = 500.0;         /* The arc from the loop into the stem. */
+-static constexpr CGFloat hand_over = 150.0;      /* Degrees: where the loop hands over to it. */
+-static constexpr CGFloat loop_end = 6.832388980; /* Radians: the loop's open end (by the gap). */
+-static constexpr CGFloat mark_h = 1184.111539;   /* Height of the whole mark. */
+-/* On the 256 x 256 artboard the menu has always used: the mark's height there. */
+-static constexpr CGFloat artboard_h = 237.2;
+-
+-static CGMutablePathRef upper_stroke()
+-{
+-  const CGFloat th_l = hand_over * M_PI / 180.0;
+-  const CGPoint c = CGPointMake(-loop_cx, -loop_cy);
+-  const CGPoint l = CGPointMake(c.x + loop_r * std::cos(th_l), c.y + loop_r * std::sin(th_l));
+-  const CGPoint c2 = CGPointMake(l.x - bend_r * std::cos(th_l), l.y - bend_r * std::sin(th_l));
+-  /* The corner's circle: touches the stem (x = 0) and lies outside the big arc. */
+-  const CGFloat dx = -corner_r - c2.x;
+-  const CGFloat dy = std::sqrt((bend_r + corner_r) * (bend_r + corner_r) - dx * dx);
+-  const CGPoint f = CGPointMake(-corner_r, c2.y + dy);
+-  const CGFloat ang_t2 = std::atan2(f.y - c2.y, f.x - c2.x);
+-  const CGFloat ang_ft2 = std::atan2(c2.y - f.y, c2.x - f.x);
+-
+-  CGMutablePathRef p = CGPathCreateMutable();
+-  CGPathMoveToPoint(p, nullptr, 0.0, stem_end);
+-  CGPathAddLineToPoint(p, nullptr, 0.0, f.y);
+-  CGPathAddArc(p, nullptr, f.x, f.y, corner_r, 0.0, ang_ft2, true);
+-  CGPathAddArc(p, nullptr, c2.x, c2.y, bend_r, ang_t2, th_l, false);
+-  CGPathAddArc(p, nullptr, c.x, c.y, loop_r, th_l, loop_end, false);
+-  return p;
+-}
+-
+ void app_mark_render(const int size, uint8_t *rgba)
+ {
+-  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+-  CGContextRef ctx = CGBitmapContextCreate(
+-      rgba, size, size, 8, size_t(size) * 4, cs, uint32_t(kCGImageAlphaPremultipliedLast));
+-  CGContextClearRect(ctx, CGRectMake(0, 0, size, size));
+-  CGContextSetShouldAntialias(ctx, true);
+-
+-  /* Artboard y down onto the bitmap. The bitmap's first row is its top; with no flip here the
+-   * artboard's top lands in the last row, which is what bottom-row-first drawing wants. */
+-  CGContextScaleCTM(ctx, size / 256.0, size / 256.0);
+-  CGContextTranslateCTM(ctx, 128.0, 128.0);
+-  const CGFloat k = artboard_h / mark_h;
+-  CGContextScaleCTM(ctx, k, k);
+-
+-  CGMutablePathRef upper = upper_stroke();
+-  const CGAffineTransform half_turn = CGAffineTransformMakeScale(-1.0, -1.0);
+-  CGMutablePathRef both = CGPathCreateMutableCopy(upper);
+-  CGPathAddPath(both, &half_turn, upper);
+-
+-  CGContextSetStrokeColorSpace(ctx, cs);
+-  CGContextSetStrokeColor(ctx, mark_yellow);
+-  CGContextSetLineWidth(ctx, line_w);
+-  CGContextSetLineCap(ctx, kCGLineCapRound);
+-  CGContextSetLineJoin(ctx, kCGLineJoinRound);
+-  CGContextAddPath(ctx, both);
+-  CGContextStrokePath(ctx);
+-
+-  CGPathRelease(both);
+-  CGPathRelease(upper);
+-  CGContextRelease(ctx);
+-  CGColorSpaceRelease(cs);
++  std::memset(rgba, 0, size_t(size) * size * 4);
++  /* Premultiplied, bottom row first: what the caller draws. */
++  ImBuf *ibuf = ui::svg_icon_bitmap(ICON_SHARIT_MARK, float(size), true);
++  if (ibuf == nullptr) {
++    return;
++  }
++  if (const uint8_t *src = ibuf->byte_buffer.data) {
++    /* The logo is wider than high: centred, and cut to the square if it is larger. */
++    const int w = std::min(size, ibuf->x), h = std::min(size, ibuf->y);
++    const int src_x = (ibuf->x - w) / 2, src_y = (ibuf->y - h) / 2;
++    const int dst_x = (size - w) / 2, dst_y = (size - h) / 2;
++    for (int y = 0; y < h; y++) {
++      std::memcpy(rgba + (size_t(dst_y + y) * size + dst_x) * 4,
++                  src + (size_t(src_y + y) * ibuf->x + src_x) * 4,
++                  size_t(w) * 4);
++    }
++  }
++  IMB_freeImBuf(ibuf);
+ }
+ 
+ }  // namespace blender::ed::sharit
+diff --git a/source/blender/editors/sharit/sharit_info_sheet.mm b/source/blender/editors/sharit/sharit_info_sheet.mm
+index d00682c2..653696c0 100644
+--- a/source/blender/editors/sharit/sharit_info_sheet.mm
++++ b/source/blender/editors/sharit/sharit_info_sheet.mm
+@@ -138,7 +138,7 @@ using blender::ed::sharit::InfoSheetLink;
+                                                                    size:28.0]];
+     mark.contentMode = UIViewContentModeScaleAspectFit;
+     mark.isAccessibilityElement = YES;
+-    mark.accessibilityLabel = @"S";
++    mark.accessibilityLabel = @"Blender";
+     mark.accessibilityTraits = UIAccessibilityTraitHeader | UIAccessibilityTraitImage;
+     mark.accessibilityIdentifier = @"SHARiTInfoMark";
+     [mark.heightAnchor constraintEqualToConstant:28.0].active = YES;
+diff --git a/source/blender/editors/sharit/sharit_panel_builtin.cc b/source/blender/editors/sharit/sharit_panel_builtin.cc
+index 7f64ea59..c01e8d73 100644
+--- a/source/blender/editors/sharit/sharit_panel_builtin.cc
++++ b/source/blender/editors/sharit/sharit_panel_builtin.cc
+@@ -4034,26 +4034,6 @@ static const char *const k_prefs_lights = R"JSON(
+ }
+ )JSON";
+ 
+-/** Preferences > Buy Me Coffee (`space_userpref.py`, `USERPREF_PT_donate`): its sentence, the
+- * button (`wm.sharit_support_open`: the link, greyed out while there is none; its name is the
+- * section's, `BLI_sharit_support.hh`) and the Apple Pay way (`sharit.donate_apple_pay`, in a build
+- * with it; greyed out while it can't pay). */
+-static const char *const k_prefs_donate = R"JSON(
+-{
+-  "root": "preferences",
+-  "sections": [
+-    {
+-      "id": "USERPREF_PT_donate", "title": "Support -=S=-", "closed": false, "data": "preferences",
+-      "rows": [
+-        {"label": "-=S=- is free and open source. If it helps your work, you can support its development."},
+-        {"operator": "wm.sharit_support_open", "icon": "FUND"},
+-        {"operator": "sharit.donate_apple_pay"}
+-      ]
+-    }
+-  ]
+-}
+-)JSON";
+-
+ /** Preferences > Navigation (`space_userpref.py`, `USERPREF_PT_navigation_*`): Orbit & Pan,
+  * Zoom, Fly & Walk (Walk and Gravity while Walk), and Gamepad (its switch in the header, the
+  * controller and its battery live, its settings, and what the controller does in Touch: since
+@@ -9317,9 +9297,6 @@ StringRef panel_set_builtin(StringRef name)
+   if (name == "prefs_extensions") {
+     return k_prefs_extensions;
+   }
+-  if (name == "prefs_donate") {
+-    return k_prefs_donate;
+-  }
+   if (name == "prefs_lights") {
+     return k_prefs_lights;
+   }
+diff --git a/source/blender/editors/sharit/sharit_preferences.mm b/source/blender/editors/sharit/sharit_preferences.mm
+index c6347748..9777fc8b 100644
+--- a/source/blender/editors/sharit/sharit_preferences.mm
++++ b/source/blender/editors/sharit/sharit_preferences.mm
+@@ -75,7 +75,7 @@ static bool section_native(const std::string &identifier)
+   return identifier == "INTERFACE" || identifier == "VIEWPORT" || identifier == "EDITING" ||
+          identifier == "ANIMATION" || identifier == "INPUT" || identifier == "SYSTEM" ||
+          identifier == "SAVE_LOAD" || identifier == "FILE_PATHS" || identifier == "THEMES" ||
+-         identifier == "LIGHTS" || identifier == "DONATE" || identifier == "NAVIGATION" ||
++         identifier == "LIGHTS" || identifier == "NAVIGATION" ||
+          identifier == "ASSETS" || identifier == "ADDONS" ||
+          identifier == "EXTENSIONS";
+ }
+diff --git a/source/blender/editors/sharit/sharit_touch_layout.mm b/source/blender/editors/sharit/sharit_touch_layout.mm
+index ebffc25e..9b997cb8 100644
+--- a/source/blender/editors/sharit/sharit_touch_layout.mm
++++ b/source/blender/editors/sharit/sharit_touch_layout.mm
+@@ -5072,11 +5072,11 @@ static NSString *const k_hold_hint = @"Touch and hold for options.";
+   SHTopRowView *top = [[SHTopRowView alloc] initWithFrame:CGRectZero];
+   top.translatesAutoresizingMaskIntoConstraints = NO;
+   [_view addSubview:top];
+-  /* -=S=-: the S mark in its orange; VoiceOver says "S", the tooltip shows the name. */
+-  SKButton *app = [self sk_icon:@"SHARIT_MARK" name:@"S" action:^(SKButton *) {
++  /* The app menu: Blender's logo in its orange (`sharit_mark.svg`). */
++  SKButton *app = [self sk_icon:@"SHARIT_MARK" name:@"Blender" action:^(SKButton *) {
+     open_menu("TOPBAR_MT_blender");
+   }];
+-  app.tooltip = @"-=S=-";
++  app.tooltip = @"Blender";
+   SKButton *export_button = [self sk_icon:@"EXPORT" name:@"Export" action:^(SKButton *) {
+     open_menu("TOPBAR_MT_file_export");
+   }];
+diff --git a/source/blender/editors/sharit/sharit_welcome.mm b/source/blender/editors/sharit/sharit_welcome.mm
+index 48e14754..53ede978 100644
+--- a/source/blender/editors/sharit/sharit_welcome.mm
++++ b/source/blender/editors/sharit/sharit_welcome.mm
+@@ -391,13 +391,13 @@ static const CGSize k_thumb_size = {64.0, 48.0};
+   [super viewDidLoad];
+   /* -=S=-: the title is the S mark in its orange; VoiceOver says "S", as a heading. The title
+    * text stays "S" for whatever names the sheet (never drawn: the mark stands in its place). */
+-  self.navigationItem.title = @"S";
++  self.navigationItem.title = @"Blender";
+   self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+   blender::WM_sharit_kit_icons(); /* (The sheet may come at the launch, before the kit's setup.) */
+   UIImageView *mark = [[UIImageView alloc] initWithImage:[SKIcons icon:@"SHARIT_MARK" size:28.0]];
+   mark.contentMode = UIViewContentModeScaleAspectFit;
+   mark.isAccessibilityElement = YES;
+-  mark.accessibilityLabel = @"S";
++  mark.accessibilityLabel = @"Blender";
+   mark.accessibilityTraits = UIAccessibilityTraitHeader | UIAccessibilityTraitImage;
+   mark.accessibilityIdentifier = @"SHARiTWelcomeMark";
+   [mark.heightAnchor constraintEqualToConstant:28.0].active = YES;
+diff --git a/source/blender/makesrna/intern/rna_userdef.cc b/source/blender/makesrna/intern/rna_userdef.cc
+index d8527121..e3abe4a6 100644
+--- a/source/blender/makesrna/intern/rna_userdef.cc
++++ b/source/blender/makesrna/intern/rna_userdef.cc
+@@ -9,7 +9,6 @@
+ #include <climits>
+ #include <cstdlib>
+ 
+-#include "BLI_sharit_support.hh" /* -=S=- */
+ #include "DNA_scene_types.h"
+ #include "DNA_sequence_types.h"
+ #include "DNA_userdef_types.h"
+@@ -79,10 +78,6 @@ const EnumPropertyItem rna_enum_preference_section_items[] = {
+     RNA_ENUM_ITEM_SEPR,
+     {USER_SECTION_DEVELOPER_TOOLS, "DEVELOPER_TOOLS", 0, "Developer Tools", ""},
+     {USER_SECTION_EXPERIMENTAL, "EXPERIMENTAL", 0, "Experimental", ""},
+-    /* SHARiT: support for the project, last in the list. */
+-    RNA_ENUM_ITEM_SEPR,
+-    /* -=S=- (the user, 12-07): "Buy Me Coffee", not "Donate" (`BLI_sharit_support.hh`). */
+-    {USER_SECTION_DONATE, "DONATE", 0, SHARIT_SUPPORT_LABEL, "Support its development"},
+     {0, nullptr, 0, nullptr, nullptr},
+ };
+ 
+@@ -5370,7 +5365,7 @@ static void rna_def_userdef_view(BlenderRNA *brna)
+       {USER_INTERFACE_STYLE_NATIVE_IOS,
+        "NATIVE_IOS",
+        0,
+-       "-=S=-",
++       "iPad",
+        "The app's own interface: native iPadOS controls over the 3D Viewport"},
+       {0, nullptr, 0, nullptr, nullptr},
+   };
+diff --git a/source/blender/windowmanager/intern/wm_files.cc b/source/blender/windowmanager/intern/wm_files.cc
+index 2e80bcd2..609aa452 100644
+--- a/source/blender/windowmanager/intern/wm_files.cc
++++ b/source/blender/windowmanager/intern/wm_files.cc
+@@ -2748,7 +2748,7 @@ static wmOperatorStatus wm_homefile_write_invoke(bContext *C,
+     return WM_operator_confirm_ex(C,
+                                   op,
+                                   IFACE_("Overwrite Startup File"),
+-                                  IFACE_("-=S=- will start next time as it is now."),
++                                  IFACE_("Blender will start next time as it is now."),
+                                   IFACE_("Overwrite"),
+                                   ui::AlertIcon::Question,
+                                   false);
+diff --git a/source/blender/windowmanager/intern/wm_ios_input_table.cc b/source/blender/windowmanager/intern/wm_ios_input_table.cc
+index b113eef2..c92de967 100644
+--- a/source/blender/windowmanager/intern/wm_ios_input_table.cc
++++ b/source/blender/windowmanager/intern/wm_ios_input_table.cc
+@@ -311,6 +311,15 @@ const Row table[] = {
+     {"tool_navigate_two_finger_drag", ANY_POINTER, GHOST_kIOSGestureTwoFingerDrag, K_ANY, S_ANY, STYLE_ANY, GHOST_kIOSInputNone, -1, -1, WM_IOS_RUNNING_FLY_WALK},
+     {"tool_navigate_pinch", ANY_POINTER, GHOST_kIOSGesturePinch, K_ANY, S_ANY, STYLE_ANY, GHOST_kIOSInputNone, -1, -1, WM_IOS_RUNNING_FLY_WALK},
+ 
++    /* Orbit uses normal viewport navigation, outside Fly/Walk and modal transforms. */
++    {"orbit_fly_walk", ANY_POINTER, GHOST_kIOSGestureThreeFingerDrag, K_ANY, S_ANY, STYLE_ANY, GHOST_kIOSInputNone, -1, -1, WM_IOS_RUNNING_FLY_WALK},
++    {"orbit_transform", ANY_POINTER, GHOST_kIOSGestureThreeFingerDrag, K_ANY, S_ANY, STYLE_ANY, GHOST_kIOSInputNone, -1, -1, WM_IOS_RUNNING_TRANSFORM_ALT},
++    {"orbit_tool_value", ANY_POINTER, GHOST_kIOSGestureThreeFingerDrag, K_ANY, WM_IOS_INPUT_TOOL_VALUE, STYLE_ANY, GHOST_kIOSInputNone},
++    {"orbit_tool_point", ANY_POINTER, GHOST_kIOSGestureThreeFingerDrag, K_ANY, WM_IOS_INPUT_TOOL_POINT, STYLE_ANY, GHOST_kIOSInputNone},
++    {"three_finger_orbit_object", GHOST_kIOSPointerFinger, GHOST_kIOSGestureThreeFingerDrag, WM_IOS_REGION_VIEW3D_OBJECT, WM_IOS_INPUT_IDLE, STYLE_ANY, GHOST_kIOSInputPanOneFinger},
++    {"three_finger_orbit_select", GHOST_kIOSPointerFinger, GHOST_kIOSGestureThreeFingerDrag, WM_IOS_REGION_VIEW3D_SELECT, WM_IOS_INPUT_IDLE, STYLE_ANY, GHOST_kIOSInputPanOneFinger},
++    {"three_finger_orbit_paint", GHOST_kIOSPointerFinger, GHOST_kIOSGestureThreeFingerDrag, WM_IOS_REGION_VIEW3D_PAINT, WM_IOS_INPUT_IDLE, STYLE_ANY, GHOST_kIOSInputPanOneFinger},
++
+     /* ---- Two fingers and more. ---- */
+     /* TRACKPADPAN with the two-finger mark: `view3d.rotate` pans the view on it,
+      * `view2d.pan`, `image.view_pan`, `clip.view_pan`. */
+diff --git a/source/blender/windowmanager/intern/wm_ios_native_ui.cc b/source/blender/windowmanager/intern/wm_ios_native_ui.cc
+index 8e7fae28..5c463faf 100644
+--- a/source/blender/windowmanager/intern/wm_ios_native_ui.cc
++++ b/source/blender/windowmanager/intern/wm_ios_native_ui.cc
+@@ -3003,7 +3003,7 @@ static const char *interface_name(const int style)
+ {
+   switch (style) {
+     case USER_INTERFACE_STYLE_NATIVE_IOS:
+-      return "-=S=-";
++      return "iPad";
+     case USER_INTERFACE_STYLE_TOUCH:
+       return "Touch";
+     default:
+@@ -3085,7 +3085,7 @@ void WM_OT_ios_switch_interface(wmOperatorType *ot)
+   static const EnumPropertyItem styles[] = {
+       {USER_INTERFACE_STYLE_CLASSIC, "CLASSIC", 0, "Desktop", ""},
+       {USER_INTERFACE_STYLE_TOUCH, "TOUCH", 0, "Touch", ""},
+-      {USER_INTERFACE_STYLE_NATIVE_IOS, "NATIVE_IOS", 0, "-=S=-", ""},
++      {USER_INTERFACE_STYLE_NATIVE_IOS, "NATIVE_IOS", 0, "iPad", ""},
+       {0, nullptr, 0, nullptr, nullptr},
+   };
+   RNA_def_enum(ot->srna, "style", styles, USER_INTERFACE_STYLE_NATIVE_IOS, "Style", "");
+diff --git a/source/blender/windowmanager/intern/wm_operators.cc b/source/blender/windowmanager/intern/wm_operators.cc
+index 0c4dbf60..8fc818d5 100644
+--- a/source/blender/windowmanager/intern/wm_operators.cc
++++ b/source/blender/windowmanager/intern/wm_operators.cc
+@@ -2569,9 +2569,9 @@ static wmOperatorStatus wm_exit_blender_invoke(bContext *C,
+ 
+ static void WM_OT_quit_blender(wmOperatorType *ot)
+ {
+-  ot->name = "Quit -=S=-";
++  ot->name = "Quit Blender";
+   ot->idname = "WM_OT_quit_blender";
+-  ot->description = "Quit -=S=-";
++  ot->description = "Quit Blender";
+ 
+   ot->invoke = wm_exit_blender_invoke;
+   ot->exec = wm_exit_blender_exec;
+diff --git a/source/blender/windowmanager/intern/wm_splash_screen.cc b/source/blender/windowmanager/intern/wm_splash_screen.cc
+index 8c5de9b5..6956acae 100644
+--- a/source/blender/windowmanager/intern/wm_splash_screen.cc
++++ b/source/blender/windowmanager/intern/wm_splash_screen.cc
+@@ -641,7 +641,7 @@ static wmOperatorStatus wm_splash_about_invoke(bContext *C,
+ 
+ void WM_OT_splash_about(wmOperatorType *ot)
+ {
+-  ot->name = "About -=S=-";
++  ot->name = "About Blender";
+   ot->idname = "WM_OT_splash_about";
+   ot->description = "Open a window with information about this app";
+ 
+diff --git a/source/blender/windowmanager/intern/wm_window.cc b/source/blender/windowmanager/intern/wm_window.cc
+index 18657f81..97537227 100644
+--- a/source/blender/windowmanager/intern/wm_window.cc
++++ b/source/blender/windowmanager/intern/wm_window.cc
+@@ -612,7 +612,7 @@ static void wm_window_title_text(wmWindowManager *wm,
+       }
+     }
+     else {
+-      win_title.append(StringRef("-=S=-"));
++      win_title.append(StringRef("Blender"));
+     }
+     return;
+   }
+@@ -2726,8 +2726,11 @@ static int wm_ghost_ios_input_action(GHOST_IWindow *ghost_window,
+       modifier = int(win->runtime->eventstate->modifier);
+     }
+   }
+-  /* Two fingers: what runs modally (a transform navigates with Alt; Fly and Walk take none). */
+-  const int running = ELEM(gesture, GHOST_kIOSGestureTwoFingerDrag, GHOST_kIOSGesturePinch) ?
++  /* Multi-finger navigation observes the rules of the running modal tool. */
++  const int running = ELEM(gesture,
++                           GHOST_kIOSGestureTwoFingerDrag,
++                           GHOST_kIOSGestureThreeFingerDrag,
++                           GHOST_kIOSGesturePinch) ?
+                           ED_sharit_running_tool_two_fingers(win) :
+                           int(WM_IOS_RUNNING_NONE);
+   /* A finger's hold in Pencil mode (where a click paints, the hold is a resting hand's). */

@@ -1,0 +1,160 @@
+name: Build Blender for iPad
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipad-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 350
+    steps:
+      - name: Check out build files
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Fetch Blender source
+        shell: bash
+        run: |
+          git init blender
+          git -C blender fetch --depth 1 https://github.com/arshlevon/-S-.git 9a8e1201163b4bd119f4a57ac71a0b50a848ba94
+          git -C blender checkout --detach FETCH_HEAD
+          git -C blender apply --check ../three-finger-orbit.patch
+          git -C blender apply ../three-finger-orbit.patch
+
+      - name: Set Blender name and icon
+        shell: bash
+        run: |
+          cp blender-logo.png blender/release/ios/SHARiT.icon/Assets/blender-logo.png
+          cp blender-icon.json blender/release/ios/SHARiT.icon/icon.json
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+
+          path = Path("blender/release/ios/Blender.app/Info.plist")
+          with path.open("rb") as f:
+              info = plistlib.load(f)
+          info["CFBundleDisplayName"] = "Blender"
+          info["CFBundleName"] = "Blender"
+          info["CFBundleSpokenName"] = "Blender"
+          with path.open("wb") as f:
+              plistlib.dump(info, f, sort_keys=False)
+          PY
+
+      - name: Add Blender Live and the splash screen
+        shell: bash
+        run: |
+          mkdir blender/scripts/addons_core/blender_live
+          cp blender_live/*.py blender/scripts/addons_core/blender_live/
+          cp blender-splash.png blender/release/datafiles/splash.png
+
+      - name: Prepare build tools and disk
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+          git lfs version
+          if [[ "$(cmake --version | head -1)" != "cmake version 4."* ]]; then
+            python3 -m venv "$RUNNER_TEMP/cmake"
+            "$RUNNER_TEMP/cmake/bin/pip" install 'cmake>=4,<5'
+            echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+          fi
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Fetch iOS and macOS libraries
+        working-directory: blender
+        shell: bash
+        run: |
+          git -c submodule.lib/macos_arm64.update=checkout submodule update --init --depth 1 -- lib/macos_arm64
+          git -C lib/macos_arm64 lfs pull
+          test -x lib/macos_arm64/python/bin/python3.13  # Sert à la précompilation, à la fin.
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/lib-ios_arm64.tar.xz" \
+            https://github.com/arshlevon/-S-/releases/download/beta-1.05/lib-ios_arm64.tar.xz
+          echo "e4abcbf57a8d096e603db3e9b8eb142579297ba86352f3e3aa923ddc0b904e53  $RUNNER_TEMP/lib-ios_arm64.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/lib-ios_arm64.tar.xz" -C lib
+          test -d lib/ios_arm64
+          rm "$RUNNER_TEMP/lib-ios_arm64.tar.xz"
+          git -C lib/macos_arm64 lfs prune --force
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Relocate the iOS library metadata
+        working-directory: blender
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          lib = Path("lib/ios_arm64").resolve()
+          old_prefix = b"/Users/arshlevon/Developer/build_ios_5.3/deps_arm64/Release/"
+          assert (lib / "png/include/png.h").is_file(), "The iOS archive is missing libpng headers"
+          changes = 0
+          for config in lib.rglob("*.cmake"):
+              original = config.read_bytes()
+              if old_prefix in original:
+                  config.write_bytes(original.replace(old_prefix, f"{lib}/".encode()))
+                  changes += 1
+          assert changes, "Expected build-machine paths in the pinned iOS archive"
+          print(f"Relocated {changes} CMake files.")
+          PY
+
+      - name: Configure Blender
+        shell: bash
+        run: cmake -S blender -B build_ios -G Xcode -DCMAKE_BUILD_TYPE=Release -DAPPLE_TARGET_DEVICE=ios -DWITH_SHARIT_BENCH=OFF -DWITH_ASSERT_ABORT=OFF -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Blender for iPad
+        shell: bash
+        run: |
+          xcodebuild -project build_ios/Blender.xcodeproj -target install -configuration Release -sdk iphoneos \
+            -jobs 2 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO GCC_GENERATE_DEBUGGING_SYMBOLS=NO build
+
+      - name: Check that the app runs on an M3 processor
+        run: python3 check_cpu.py build_ios/bin/Release/Blender.app/Blender
+
+      - name: Precompile the Python scripts
+        shell: bash
+        run: |
+          # The app bundle is read-only on the iPad: without these, Python recompiles at every launch.
+          py=blender/lib/macos_arm64/python/bin/python3.13
+          assets=build_ios/bin/Release/Blender.app/Assets/5.3
+          test -d "$assets/python/lib/python3.13"
+          "$py" -I -m compileall -q -j 0 --invalidation-mode unchecked-hash \
+            "$assets/python/lib" "$assets/scripts" > "$RUNNER_TEMP/compileall.log" || tail -30 "$RUNNER_TEMP/compileall.log"
+          count=$(find "$assets" -name '*.pyc' | wc -l)
+          echo "$count compiled files"
+          test "$count" -gt 1500
+          test -n "$(find "$assets/scripts/addons_core/blender_live" -name '*.pyc')"
+
+      - name: Prepare app frameworks
+        shell: bash
+        run: |
+          python3 blender/release/ios/tools/package_testflight.py \
+            build_ios/bin/Release/Blender.app "$RUNNER_TEMP/BlenderS.xcarchive" \
+            --bundle-id com.arshlevon.s --build 1 --sign -
+
+      - name: Package the unsigned IPA
+        shell: bash
+        run: |
+          zsh blender/release/ios/tools/package_ipa.sh \
+            "$RUNNER_TEMP/BlenderS.xcarchive/Products/Applications/Blender.app" \
+            "$RUNNER_TEMP/BlenderS.ipa"
+          unzip -tq "$RUNNER_TEMP/BlenderS.ipa"
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: BlenderS-iPad
+          path: ${{ runner.temp }}/BlenderS.ipa
+          compression-level: 0
+          if-no-files-found: error

@@ -1,0 +1,13 @@
+{
+  "fill-specializations": [
+    { "value": { "solid": "srgb:0.06000,0.06000,0.06000,1.00000" } },
+    { "appearance": "dark", "value": { "solid": "srgb:0.06000,0.06000,0.06000,1.00000" } }
+  ],
+  "groups": [{
+    "layers": [{
+      "image-name": "blender-logo.png",
+      "name": "Blender"
+    }]
+  }],
+  "supported-platforms": { "squares": "shared" }
+}
